@@ -1,0 +1,499 @@
+"""Air Cursor — MediaPipe Tasks HandLandmarker (15.6-inch Windows laptop)."""
+
+from pathlib import Path
+import sys
+import time
+import collections
+from typing import Deque, Optional, Tuple
+
+_APP_DIR = str(Path(__file__).resolve().parent)
+if _APP_DIR not in sys.path:
+    sys.path.insert(0, _APP_DIR)
+
+import ctypes
+import cv2
+import mediapipe as mp
+from mediapipe.tasks import python as mp_python
+from mediapipe.tasks.python import vision
+import numpy as np
+import pyautogui
+
+from config import Settings
+from filters import OneEuroFilter2D
+from gestures import (
+    ClutchController,
+    PinchController,
+    ScrollController,
+    TwoHandController,
+    classify_hand_pose,
+    pinch_ratio,
+)
+
+pyautogui.PAUSE = 0
+pyautogui.FAILSAFE = True
+
+HAND_CONNECTIONS = (
+    (0,1),(1,2),(2,3),(3,4),
+    (0,5),(5,6),(6,7),(7,8),
+    (5,9),(9,10),(10,11),(11,12),
+    (9,13),(13,14),(14,15),(15,16),
+    (13,17),(17,18),(18,19),(19,20),
+    (0,17),
+)
+
+CANVAS_COLORS = [
+    ("CYAN",    (255, 255,   0)),
+    ("GREEN",   (  0, 220, 100)),
+    ("YELLOW",  (  0, 230, 255)),
+    ("MAGENTA", (255,   0, 255)),
+    ("WHITE",   (255, 255, 255)),
+]
+
+
+# ─── Windows raw scroll ───────────────────────────────────────────────────────
+
+def _raw_scroll(ticks: int) -> None:
+    """Direct WM_MOUSEWHEEL — 1 tick = 1 standard notch (120 WHEEL_DELTA units)."""
+    ctypes.windll.user32.mouse_event(0x0800, 0, 0, ctypes.c_long(ticks * 120), 0)
+
+
+# ─── CLAHE low-light enhancement ─────────────────────────────────────────────
+
+_clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+
+def enhance_frame(frame: np.ndarray) -> np.ndarray:
+    try:
+        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+        l, a, b = cv2.split(lab)
+        if float(l.mean()) < 90:
+            l = _clahe.apply(l)
+            frame = cv2.cvtColor(cv2.merge([l, a, b]), cv2.COLOR_LAB2BGR)
+    except Exception:
+        pass
+    return frame
+
+
+# ─── Cursor velocity tracker ──────────────────────────────────────────────────
+
+class VelocityTracker:
+    """
+    Tracks normalized cursor velocity over a short rolling window.
+    Used by PinchController's velocity gate: if the user is still
+    swiping the cursor across the screen, pinch is deferred until
+    they slow down — preventing accidental click-while-moving.
+    """
+    def __init__(self, window: int = 5) -> None:
+        self._xs: Deque[Tuple[float, float]] = collections.deque(maxlen=window)
+
+    def update(self, nx: float, ny: float, t: float) -> float:
+        """Push new sample; return instantaneous speed (normalized units/sec)."""
+        if self._xs:
+            px, py = self._xs[-1][0], self._xs[-1][1]
+            pt = self._xs[-1][2] if len(self._xs[0]) > 2 else t  # type: ignore[misc]
+        self._xs.append((nx, ny, t))  # type: ignore[arg-type]
+        if len(self._xs) < 2:
+            return 0.0
+        (x0, y0, t0), (x1, y1, t1) = self._xs[0], self._xs[-1]  # type: ignore[misc]
+        dt = max(t1 - t0, 1e-4)
+        return (abs(x1 - x0) + abs(y1 - y0)) / dt  # Manhattan speed (normalized)
+
+    def reset(self) -> None:
+        self._xs.clear()
+
+
+# ─── Logging ──────────────────────────────────────────────────────────────────
+
+class StatusLogger:
+    def __init__(self) -> None:
+        self._last_mode: Optional[str] = None
+
+    def mode(self, label: str) -> None:
+        if label != self._last_mode:
+            self._last_mode = label
+            print(f"[MODE]  {label}")
+
+    @staticmethod
+    def event(msg: str) -> None:
+        print(f"[EVENT] {msg}")
+
+
+# ─── Camera / Landmarker setup ────────────────────────────────────────────────
+
+def open_camera(s: Settings) -> cv2.VideoCapture:
+    for backend in (cv2.CAP_DSHOW, cv2.CAP_ANY):
+        cap = cv2.VideoCapture(s.camera_index, backend)
+        if cap.isOpened():
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH,  s.frame_width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, s.frame_height)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            return cap
+        cap.release()
+    return cv2.VideoCapture(s.camera_index)
+
+
+def create_landmarker(s: Settings) -> vision.HandLandmarker:
+    if not s.model_path.is_file():
+        raise FileNotFoundError(f"Model not found: {s.model_path}")
+    opts = vision.HandLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=str(s.model_path)),
+        running_mode=vision.RunningMode.VIDEO,
+        num_hands=2,
+        min_hand_detection_confidence=s.min_detection_confidence,
+        min_tracking_confidence=s.min_tracking_confidence,
+    )
+    return vision.HandLandmarker.create_from_options(opts)
+
+
+# ─── Coordinate mapping ───────────────────────────────────────────────────────
+
+def map_to_screen(x: float, y: float, s: Settings) -> Tuple[float, float]:
+    """Landmark [0..1] → compact active-box → [0..1] screen normal."""
+    span_x = max(1.0 - 2.0 * s.margin_x,              1e-4)
+    span_y = max(1.0 - s.margin_top - s.margin_bottom, 1e-4)
+    return (min(max((x - s.margin_x)   / span_x, 0.0), 1.0),
+            min(max((y - s.margin_top) / span_y, 0.0), 1.0))
+
+
+def norm_to_px(nx: float, ny: float, sw: int, sh: int, pad: int) -> Tuple[int, int]:
+    return (max(pad, min(sw - 1 - pad, int(round(nx * (sw - 1))))),
+            max(pad, min(sh - 1 - pad, int(round(ny * (sh - 1))))))
+
+
+# ─── Drawing ──────────────────────────────────────────────────────────────────
+
+def draw_skeleton(frame: np.ndarray, lm, w: int, h: int, color: Tuple) -> None:
+    for s_i, e_i in HAND_CONNECTIONS:
+        cv2.line(frame,
+                 (int(lm[s_i].x * w), int(lm[s_i].y * h)),
+                 (int(lm[e_i].x * w), int(lm[e_i].y * h)),
+                 color, 2, cv2.LINE_AA)
+
+
+def draw_hud(frame: np.ndarray, s: Settings, mode: str, locked: bool,
+             canvas_mode: bool, color_name: str, fps: float,
+             vel: float, pose_dbg: str) -> None:
+    h, w = frame.shape[:2]
+    bx1, bx2 = int(s.margin_x * w), int((1 - s.margin_x) * w)
+    by1, by2 = int(s.margin_top * h), int((1 - s.margin_bottom) * h)
+    cv2.rectangle(frame, (bx1, by1), (bx2, by2),
+                  (60, 60, 230) if locked else (0, 200, 160), 1)
+
+    cv2.rectangle(frame, (0, 0), (w, 46), (15, 15, 20), -1)
+    status_col = (80, 90, 255) if locked else (0, 255, 230)
+    canvas_tag = f" | Canvas:{color_name}" if canvas_mode else ""
+    dbg_tag    = f"  [{pose_dbg}  v={vel:.2f}]" if pose_dbg else ""
+    cv2.putText(frame, f"{mode}{canvas_tag}  {fps:.0f}fps{dbg_tag}",
+                (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.58, status_col, 2, cv2.LINE_AA)
+
+    cv2.rectangle(frame, (0, h - 32), (w, h), (15, 15, 20), -1)
+    cv2.putText(frame, "[c]Canvas  [x]Clear  [k]Color  [l]Lock  [d]Debug  [q]Quit",
+                (10, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (190, 190, 190), 1, cv2.LINE_AA)
+
+
+def exec_two_hand(res, logger: StatusLogger) -> None:
+    if res.zoom_action in ("PAGE_ZOOM_IN", "ZOOM_IN"):
+        pyautogui.hotkey("ctrl", "=");  logger.event("Zoom In (ctrl+=)")
+    elif res.zoom_action in ("PAGE_ZOOM_OUT", "ZOOM_OUT"):
+        pyautogui.hotkey("ctrl", "-");  logger.event("Zoom Out (ctrl+-)")
+    if res.media_action == "SPACE":
+        pyautogui.press("space");       logger.event("Play/Pause")
+    elif res.media_action == "LEFT":
+        pyautogui.press("left");        logger.event("Seek -5s ◀")
+    elif res.media_action == "RIGHT":
+        pyautogui.press("right");       logger.event("Seek +5s ▶")
+    elif res.media_action == "VOL_UP":
+        pyautogui.press("volumeup");    logger.event("Vol Up 🔊")
+    elif res.media_action == "VOL_DOWN":
+        pyautogui.press("volumedown");  logger.event("Vol Down 🔉")
+
+
+# ─── Main loop ────────────────────────────────────────────────────────────────
+
+def run() -> int:
+    s = Settings()
+    logger   = StatusLogger()
+    screen_w, screen_h = pyautogui.size()
+
+    try:
+        landmarker = create_landmarker(s)
+    except Exception as exc:
+        print(f"[ERROR] HandLandmarker load failed: {exc}"); return 1
+
+    cap = open_camera(s)
+    if not cap.isOpened():
+        print("[ERROR] Cannot open webcam. Check camera privacy permissions.")
+        landmarker.close(); return 1
+
+    cursor_filter = OneEuroFilter2D(s.filter_min_cutoff, s.filter_beta, s.filter_d_cutoff)
+    pinch_ctrl    = PinchController(s)
+    scroll_ctrl   = ScrollController(s)
+    clutch_ctrl   = ClutchController(s)
+    two_hand_ctrl = TwoHandController(s)
+    vel_tracker   = VelocityTracker(window=5)
+
+    canvas: Optional[np.ndarray] = None
+    canvas_mode   = False
+    color_idx     = 0
+    prev_canvas_pt: Optional[Tuple[int, int]] = None
+    last_sent_xy: Optional[Tuple[int, int]] = None
+    debug_mode    = False
+
+    start_mono = time.monotonic()
+    last_ts_ms = -1
+    fps = 0.0;  prev_fps_t = start_mono
+    empty_frames = 0
+    cur_vel = 0.0        # normalized cursor speed, updated each frame
+
+    print(
+        f"[READY] {screen_w}×{screen_h}  |  "
+        "POINT=Move  PEACE=Scroll  PINCH=Click(exact pos)  PINCH-HOLD=Drag  FIST=Lock  |  "
+        "2H: PinchPinch=Page Zoom  OpenOpen=Tab Zoom  FistOpen=Media  FistFist=Space"
+    )
+
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None or frame.size == 0:
+                empty_frames += 1
+                if empty_frames >= s.max_empty_frames:
+                    print("[ERROR] Webcam stopped."); break
+                time.sleep(0.015); continue
+            empty_frames = 0
+
+            frame = cv2.flip(frame, 1)
+            frame = enhance_frame(frame)
+            h, w  = frame.shape[:2]
+
+            if canvas is None or canvas.shape[:2] != (h, w):
+                canvas = np.zeros((h, w, 3), dtype=np.uint8)
+
+            now = time.monotonic()
+            dt  = max(now - prev_fps_t, 1e-4)
+            fps = 0.92 * fps + 0.08 / dt if fps > 0 else 1.0 / dt
+            prev_fps_t = now
+
+            ts_ms  = max(last_ts_ms + 1, int((now - start_mono) * 1000))
+            last_ts_ms = ts_ms
+            rgb    = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            result = landmarker.detect_for_video(mp_img, ts_ms)
+            hands  = result.hand_landmarks if result.hand_landmarks else []
+
+            skel_col = (60, 60, 230) if clutch_ctrl.locked else (0, 220, 110)
+            for lm in hands:
+                draw_skeleton(frame, lm, w, h, skel_col)
+
+            mode_text = "LOCKED 🔒" if clutch_ctrl.locked else "IDLE"
+            pose_dbg  = ""
+
+            # ── Fist Clutch (1-hand only) ──────────────────────────────────
+            if len(hands) == 1:
+                pose_s = classify_hand_pose(hands[0])
+                if debug_mode: pose_dbg = pose_s
+                if clutch_ctrl.update(pose_s, now):
+                    cursor_filter.reset(); scroll_ctrl.reset()
+                    vel_tracker.reset();   prev_canvas_pt = None; last_sent_xy = None
+                    if pinch_ctrl.reset() == "DROP": pyautogui.mouseUp()
+                    two_hand_ctrl.reset()
+                    logger.event("LOCKED 🔒" if clutch_ctrl.locked else "UNLOCKED 🔓")
+            else:
+                clutch_ctrl.reset_hold()
+
+            if clutch_ctrl.locked:
+                mode_text = "LOCKED 🔒 (Fist to Unlock)"
+
+            elif len(hands) >= 2:
+                # ── 2-Hand Mode ───────────────────────────────────────────
+                if debug_mode:
+                    pose_dbg = f"{classify_hand_pose(hands[0])}+{classify_hand_pose(hands[1])}"
+                if pinch_ctrl.reset() == "DROP": pyautogui.mouseUp()
+                scroll_ctrl.reset(); cursor_filter.reset(); vel_tracker.reset()
+                prev_canvas_pt = None
+
+                res2 = two_hand_ctrl.update(hands, w, h, now)
+                mode_text = res2.mode_label
+                if res2.line_pts:
+                    cv2.line(frame, res2.line_pts[0], res2.line_pts[1], (0, 255, 255), 2, cv2.LINE_AA)
+                exec_two_hand(res2, logger)
+
+            elif len(hands) == 1:
+                # ── 1-Hand Mode ───────────────────────────────────────────
+                two_hand_ctrl.reset()
+                lm   = hands[0]
+                pose = classify_hand_pose(lm)
+                if debug_mode: pose_dbg = pose
+
+                index_lm = lm[8];  thumb_lm = lm[4]
+                ix, iy   = int(index_lm.x * w), int(index_lm.y * h)
+                tx, ty   = int(thumb_lm.x * w), int(thumb_lm.y * h)
+
+                # Filtered cursor
+                nx, ny       = map_to_screen(index_lm.x, index_lm.y, s)
+                sx, sy       = cursor_filter(nx, ny, now)
+                target_xy    = norm_to_px(sx, sy, screen_w, screen_h, s.screen_edge_pad)
+                cur_vel      = vel_tracker.update(sx, sy, now)
+
+                # ── Scroll (Peace) ─────────────────────────────────────────
+                scroll_out = scroll_ctrl.update(lm, pose)
+                if scroll_out.active:
+                    pinch_ctrl.reset()
+                    if scroll_out.ticks != 0:
+                        _raw_scroll(scroll_out.ticks)
+                    mode_text = scroll_out.mode_label
+                    cv2.circle(frame, (ix, iy), 8, (100, 255, 100), -1)
+                    cv2.circle(frame, (int(lm[12].x * w), int(lm[12].y * h)), 8, (100, 255, 100), -1)
+
+                # ── Pinch / Drag / Click ───────────────────────────────────
+                else:
+                    scroll_ctrl.reset()
+                    ratio     = pinch_ratio(lm, w, h)
+                    pinch_out = pinch_ctrl.update(
+                        ratio, pose, target_xy, now,
+                        cursor_velocity=cur_vel,
+                        canvas_mode=canvas_mode,
+                    )
+
+                    if canvas_mode:
+                        _, draw_bgr = CANVAS_COLORS[color_idx]
+                        pen_down = pose == "POINT" or pinch_out.pinching
+                        if pen_down and pose != "FIST":
+                            if prev_canvas_pt:
+                                cv2.line(canvas, prev_canvas_pt, (ix, iy), draw_bgr, 4, cv2.LINE_AA)
+                            prev_canvas_pt = (ix, iy)
+                            cv2.circle(frame, (ix, iy), 7, draw_bgr, -1)
+                            mode_text = "CANVAS DRAW ✏"
+                        else:
+                            prev_canvas_pt = None
+                            cv2.circle(frame, (ix, iy), 8, draw_bgr, 2)
+                            mode_text = "CANVAS HOVER"
+                    else:
+                        prev_canvas_pt = None
+
+                        # ── Move cursor ────────────────────────────────────
+                        # During pre-drag pinch: actively hold cursor at anchor
+                        if pinch_out.freeze_cursor and pinch_out.anchor_xy:
+                            move_xy = pinch_out.anchor_xy
+                        else:
+                            move_xy = target_xy
+
+                        if pose != "FIST":
+                            if (last_sent_xy is None
+                                    or abs(move_xy[0] - last_sent_xy[0]) >= s.cursor_deadzone_px
+                                    or abs(move_xy[1] - last_sent_xy[1]) >= s.cursor_deadzone_px):
+                                pyautogui.moveTo(move_xy[0], move_xy[1])
+                                last_sent_xy = move_xy
+
+                        # ── Pinch events ───────────────────────────────────
+                        if pinch_out.event == "DRAG_START":
+                            pyautogui.mouseDown()
+                            logger.event("🖱 Drag START")
+
+                        elif pinch_out.event == "DROP":
+                            pyautogui.mouseUp()
+                            logger.event("🖱 Drop")
+
+                        elif pinch_out.event == "CLICK":
+                            # ★ KEY FIX: pass explicit coordinates so the click
+                            # always lands exactly at the frozen anchor position,
+                            # regardless of any residual cursor drift.
+                            if pinch_out.click_xy:
+                                cx, cy = pinch_out.click_xy
+                                pyautogui.click(cx, cy)
+                                logger.event(f"🖱 Click @ ({cx},{cy})")
+                            else:
+                                pyautogui.click()
+                                logger.event("🖱 Click")
+
+                        # ── Visual feedback ────────────────────────────────
+                        if pinch_out.dragging:
+                            mode_text = "DRAGGING 🖐 (Release to drop)"
+                            cv2.circle(frame, (ix, iy), 10, (0, 80, 255), -1)
+                            cv2.line(frame, (tx, ty), (ix, iy), (0, 100, 255), 2, cv2.LINE_AA)
+
+                        elif pinch_out.pinching:
+                            pct = pinch_out.charge_pct
+                            mode_text = f"PINCH HOLD {pct}%  →  Drag"
+                            cv2.circle(frame, (ix, iy), 10, (0, 200, 255), 2)
+                            # Charge-up arc shows drag countdown
+                            angle = int(360 * pct / 100)
+                            cv2.ellipse(frame, (ix, iy), (22, 22), -90, 0, angle,
+                                        (0, 200, 255), 3, cv2.LINE_AA)
+                            # Show frozen anchor crosshair
+                            if pinch_out.anchor_xy:
+                                ax2, ay2 = pinch_out.anchor_xy
+                                cv2.drawMarker(frame, (ax2, ay2), (0, 255, 180),
+                                               cv2.MARKER_CROSS, 20, 2, cv2.LINE_AA)
+
+                        elif cur_vel > s.pinch_velocity_gate:
+                            mode_text = "MOVING (slow down to click)"
+                            cv2.circle(frame, (ix, iy), 8, (60, 180, 255), 2)
+                        else:
+                            mode_text = "MOVE 👆  (ready to click)"
+                            cv2.circle(frame, (ix, iy), 8, (0, 255, 230), -1)
+
+                        cv2.circle(frame, (tx, ty), 6, (255, 140, 0), -1)
+
+            else:
+                # ── No hands ──────────────────────────────────────────────
+                two_hand_ctrl.reset(); scroll_ctrl.reset()
+                vel_tracker.reset();   prev_canvas_pt = None; last_sent_xy = None
+                if pinch_ctrl.reset() == "DROP": pyautogui.mouseUp()
+                mode_text = "NO HAND DETECTED"
+
+            logger.mode(mode_text)
+
+            # ── Canvas overlay ─────────────────────────────────────────────
+            if canvas_mode and canvas is not None:
+                mask = canvas.any(axis=2)
+                frame[mask] = cv2.addWeighted(frame, 0.20, canvas, 0.80, 0)[mask]
+
+            draw_hud(frame, s, mode_text, clutch_ctrl.locked, canvas_mode,
+                     CANVAS_COLORS[color_idx][0], fps,
+                     cur_vel if debug_mode else 0.0,
+                     pose_dbg if debug_mode else "")
+            cv2.imshow(s.window_title, frame)
+
+            # ── Keyboard shortcuts ─────────────────────────────────────────
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27):
+                break
+            elif key == ord("c"):
+                canvas_mode = not canvas_mode;  prev_canvas_pt = None
+                if pinch_ctrl.reset() == "DROP": pyautogui.mouseUp()
+                logger.event(f"Canvas {'ON' if canvas_mode else 'OFF'}")
+            elif key == ord("x"):
+                canvas = np.zeros((h, w, 3), dtype=np.uint8);  prev_canvas_pt = None
+                logger.event("Canvas cleared")
+            elif key == ord("k"):
+                color_idx = (color_idx + 1) % len(CANVAS_COLORS)
+                logger.event(f"Canvas color → {CANVAS_COLORS[color_idx][0]}")
+            elif key == ord("l"):
+                clutch_ctrl.locked = not clutch_ctrl.locked;  clutch_ctrl.reset_hold()
+                cursor_filter.reset();  scroll_ctrl.reset();  vel_tracker.reset()
+                prev_canvas_pt = None;  last_sent_xy = None
+                if pinch_ctrl.reset() == "DROP": pyautogui.mouseUp()
+                two_hand_ctrl.reset()
+                logger.event("LOCKED 🔒" if clutch_ctrl.locked else "UNLOCKED 🔓")
+            elif key == ord("d"):
+                debug_mode = not debug_mode
+                logger.event(f"Debug {'ON' if debug_mode else 'OFF'}")
+
+            if cv2.getWindowProperty(s.window_title, cv2.WND_PROP_VISIBLE) < 1:
+                break
+
+    except pyautogui.FailSafeException:
+        print("[INFO] FailSafe triggered. Exiting.")
+    except KeyboardInterrupt:
+        print("[INFO] Interrupted.")
+    finally:
+        if pinch_ctrl.pinching:
+            try: pyautogui.mouseUp()
+            except Exception: pass
+        landmarker.close();  cap.release();  cv2.destroyAllWindows()
+        print("[EXIT] Cleaned up: webcam, landmarker, mouse state.")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run())
