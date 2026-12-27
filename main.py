@@ -246,6 +246,8 @@ class FloatingStatusWidget:
         self.toggle_callback = toggle_callback
         self.x = 0
         self.y = 0
+        self._last_text = ""
+        self._last_locked = None
 
         self.win = tk.Toplevel(parent)
         self.win.overrideredirect(True)
@@ -277,8 +279,11 @@ class FloatingStatusWidget:
         y = self.win.winfo_y() + deltay
         self.win.geometry(f"+{x}+{y}")
 
-    def update_text(self, text, locked=False):
-        self.label.config(text=f"{text}\n(Double-click to open Panel)", fg="#ff5555" if locked else "#00ffcc")
+    def update_text(self, text: str, locked: bool = False):
+        if text != self._last_text or locked != self._last_locked:
+            self._last_text = text
+            self._last_locked = locked
+            self.label.config(text=f"{text}\n(Double-click to open Panel)", fg="#ff5555" if locked else "#00ffcc")
 
     def show(self):
         try:
@@ -506,7 +511,7 @@ def run() -> int:
     cur_vel = 0.0
     mode_text = "IDLE"
 
-    # Caching variables for optimized Tkinter UI updates
+    # Caching variables for optimized UI updates
     last_status = ""
     last_canvas_mode = None
     last_locked = None
@@ -695,34 +700,41 @@ def run() -> int:
                                 pyautogui.click()
                                 logger.event("🖱 Click")
 
-                        # ── Visual feedback ────────────────────────────────
-                        if show_preview:
-                            if pinch_out.dragging:
-                                mode_text = "DRAGGING 🖐 (Release to drop)"
+                        # ── Mode text & Visual feedback ────────────────────
+                        if pinch_out.dragging:
+                            mode_text = "DRAGGING 🖐 (Release to drop)"
+                            if show_preview:
                                 cv2.circle(frame, (ix, iy), 10, (0, 80, 255), -1)
                                 cv2.line(frame, (tx, ty), (ix, iy), (0, 100, 255), 2, cv2.LINE_AA)
 
-                            elif pinch_out.pinching:
-                                pct = pinch_out.charge_pct
-                                mode_text = f"PINCH HOLD {pct}%  →  Drag"
+                        elif pinch_out.pinching:
+                            pct = pinch_out.charge_pct
+                            mode_text = f"PINCH HOLD {pct}%  →  Drag"
+                            if show_preview:
                                 cv2.circle(frame, (ix, iy), 10, (0, 200, 255), 2)
                                 angle = int(360 * pct / 100)
                                 cv2.ellipse(frame, (ix, iy), (22, 22), -90, 0, angle,
                                             (0, 200, 255), 3, cv2.LINE_AA)
                                 if pinch_out.anchor_xy:
-                                    ax2, ay2 = pinch_out.anchor_xy
-                                    ax_f = int(ax2 * w / screen_w)
-                                    ay_f = int(ay2 * h / screen_h)
+                                    span_x = max(1.0 - 2.0 * s.margin_x, 1e-4)
+                                    span_y = max(1.0 - s.margin_top - s.margin_bottom, 1e-4)
+                                    ax_norm = pinch_out.anchor_xy[0] / max(screen_w - 1, 1)
+                                    ay_norm = pinch_out.anchor_xy[1] / max(screen_h - 1, 1)
+                                    ax_f = int((ax_norm * span_x + s.margin_x) * w)
+                                    ay_f = int((ay_norm * span_y + s.margin_top) * h)
                                     cv2.drawMarker(frame, (ax_f, ay_f), (0, 255, 180),
                                                    cv2.MARKER_CROSS, 20, 2, cv2.LINE_AA)
 
-                            elif cur_vel > s.pinch_velocity_gate:
-                                mode_text = "MOVING (slow down to click)"
+                        elif cur_vel > s.pinch_velocity_gate:
+                            mode_text = "MOVING (slow down to click)"
+                            if show_preview:
                                 cv2.circle(frame, (ix, iy), 8, (60, 180, 255), 2)
-                            else:
-                                mode_text = "MOVE 👆  (ready to click)"
+                        else:
+                            mode_text = "MOVE 👆  (ready to click)"
+                            if show_preview:
                                 cv2.circle(frame, (ix, iy), 8, (0, 255, 230), -1)
 
+                        if show_preview:
                             cv2.circle(frame, (tx, ty), 6, (255, 140, 0), -1)
 
             else:
@@ -777,6 +789,10 @@ def run() -> int:
                     show_preview = False
                     show_preview_var.set(False)
                     cv_window_created = False
+                    try:
+                        cv2.destroyWindow(s.window_title)
+                    except Exception:
+                        pass
                     floating_widget.show()
 
     except pyautogui.FailSafeException:
