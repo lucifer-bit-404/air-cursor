@@ -11,8 +11,8 @@ class Settings:
     # ── Model & Camera ───────────────────────────────────────────────────────
     model_path: Path = BASE_DIR / "hand_landmarker.task"
     camera_index: int = 0
-    frame_width: int = 960
-    frame_height: int = 540
+    frame_width: int = 1280
+    frame_height: int = 720
     max_empty_frames: int = 30
     window_title: str = 'Air Cursor Smart (15.6")'
 

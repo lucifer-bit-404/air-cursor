@@ -5,6 +5,7 @@ import sys
 import time
 import collections
 import argparse
+import threading
 from typing import Deque, Optional, Tuple
 
 _APP_DIR = str(Path(__file__).resolve().parent)
@@ -111,6 +112,39 @@ class StatusLogger:
     @staticmethod
     def event(msg: str) -> None:
         print(f"[EVENT] {msg}")
+
+
+# ─── Threaded Camera Frame Grabber ───────────────────────────────────────────
+
+class FrameGrabber:
+    """Non-blocking background thread for capturing camera frames continuously."""
+    def __init__(self, cap: cv2.VideoCapture):
+        self.cap = cap
+        self.frame: Optional[np.ndarray] = None
+        self.ok = False
+        self.running = True
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._update, daemon=True)
+        self.thread.start()
+
+    def _update(self) -> None:
+        while self.running:
+            ok, frame = self.cap.read()
+            if ok and frame is not None:
+                with self.lock:
+                    self.frame = frame
+                    self.ok = ok
+            else:
+                time.sleep(0.005)
+
+    def read(self) -> Tuple[bool, Optional[np.ndarray]]:
+        with self.lock:
+            if self.frame is not None:
+                return self.ok, self.frame.copy()
+            return False, None
+
+    def stop(self) -> None:
+        self.running = False
 
 
 # ─── Camera / Landmarker setup ────────────────────────────────────────────────
@@ -281,7 +315,7 @@ def run() -> int:
     # ── Initialize Tkinter Control Panel ─────────────────────────────────────
     root = tk.Tk()
     root.title("Air Cursor - Control Panel")
-    root.geometry("320x340")
+    root.geometry("340x440")
     root.minsize(300, 320)
     root.attributes("-topmost", True)
 
@@ -325,12 +359,14 @@ def run() -> int:
     floating_widget = FloatingStatusWidget(root, toggle_control_panel)
 
     if not debug_flag:
+        # Truly 100% zero-window background mode
         root.withdraw()
         show_preview = False
         show_preview_var.set(False)
-        floating_widget.show()
-        print("[INFO] Air Cursor running in background mode. Double-click the floating indicator to open Control Panel, or run with --debug.")
+        floating_widget.hide()
+        print("[INFO] Air Cursor running in 100% background mode (zero windows). Use python main.py --debug for preview & control panel.")
     else:
+        # Debug mode
         root.deiconify()
         show_preview = True
         show_preview_var.set(True)
@@ -383,16 +419,44 @@ def run() -> int:
         logger.event(f"Debug {'ON' if debug_mode else 'OFF'}")
 
     preview_chk = ttk.Checkbutton(controls_frame, text="Show Camera Preview Window", variable=show_preview_var, command=on_toggle_preview)
-    preview_chk.pack(anchor=tk.W, pady=4)
+    preview_chk.pack(anchor=tk.W, pady=3)
 
     canvas_chk = ttk.Checkbutton(controls_frame, text="Air Canvas Mode [c]", variable=canvas_mode_var, command=on_toggle_canvas)
-    canvas_chk.pack(anchor=tk.W, pady=4)
+    canvas_chk.pack(anchor=tk.W, pady=3)
 
     lock_chk = ttk.Checkbutton(controls_frame, text="Lock Cursor (Fist) [l]", variable=locked_var, command=on_toggle_lock)
-    lock_chk.pack(anchor=tk.W, pady=4)
+    lock_chk.pack(anchor=tk.W, pady=3)
 
     debug_chk = ttk.Checkbutton(controls_frame, text="Debug Overlay [d]", variable=debug_mode_var, command=on_toggle_debug)
-    debug_chk.pack(anchor=tk.W, pady=4)
+    debug_chk.pack(anchor=tk.W, pady=3)
+
+    # ── Window Size Controls ──────────────────────────────────────────────────
+    size_frame = ttk.LabelFrame(controls_frame, text="Window Size Controls", padding=6)
+    size_frame.pack(fill=tk.X, pady=6)
+
+    def resize_panel(w: int, h: int):
+        root.geometry(f"{w}x{h}")
+
+    panel_size_btn_frame = ttk.Frame(size_frame)
+    panel_size_btn_frame.pack(fill=tk.X, pady=2)
+    ttk.Label(panel_size_btn_frame, text="Panel Size:").pack(side=tk.LEFT, padx=4)
+    ttk.Button(panel_size_btn_frame, text="Small", width=6, command=lambda: resize_panel(300, 360)).pack(side=tk.LEFT, padx=2)
+    ttk.Button(panel_size_btn_frame, text="Med", width=6, command=lambda: resize_panel(360, 440)).pack(side=tk.LEFT, padx=2)
+    ttk.Button(panel_size_btn_frame, text="Large", width=6, command=lambda: resize_panel(420, 500)).pack(side=tk.LEFT, padx=2)
+
+    def resize_opencv(w: int, h: int):
+        if show_preview:
+            try:
+                cv2.resizeWindow(s.window_title, w, h)
+            except Exception:
+                pass
+
+    cv_size_btn_frame = ttk.Frame(size_frame)
+    cv_size_btn_frame.pack(fill=tk.X, pady=2)
+    ttk.Label(cv_size_btn_frame, text="Preview Size:").pack(side=tk.LEFT, padx=4)
+    ttk.Button(cv_size_btn_frame, text="640x360", width=8, command=lambda: resize_opencv(640, 360)).pack(side=tk.LEFT, padx=2)
+    ttk.Button(cv_size_btn_frame, text="960x540", width=8, command=lambda: resize_opencv(960, 540)).pack(side=tk.LEFT, padx=2)
+    ttk.Button(cv_size_btn_frame, text="1280x720", width=8, command=lambda: resize_opencv(1280, 720)).pack(side=tk.LEFT, padx=2)
 
     actions_frame = ttk.Frame(root, padding=10)
     actions_frame.pack(fill=tk.X, padx=5)
@@ -420,6 +484,9 @@ def run() -> int:
         root.destroy()
         return 1
 
+    # Non-blocking threaded camera grabber
+    frame_grabber = FrameGrabber(cap)
+
     cursor_filter = OneEuroFilter2D(s.filter_min_cutoff, s.filter_beta, s.filter_d_cutoff)
     pinch_ctrl    = PinchController(s)
     scroll_ctrl   = ScrollController(s)
@@ -444,6 +511,8 @@ def run() -> int:
     last_canvas_mode = None
     last_locked = None
     last_debug_mode = None
+
+    cv_window_created = False
 
     print(
         f"[READY] {screen_w}×{screen_h}  |  "
@@ -475,17 +544,20 @@ def run() -> int:
                 debug_mode_var.set(debug_mode)
                 last_debug_mode = debug_mode
 
-            ok, frame = cap.read()
+            ok, frame = frame_grabber.read()
             if not ok or frame is None or frame.size == 0:
                 empty_frames += 1
                 if empty_frames >= s.max_empty_frames:
-                    print("[ERROR] Webcam stopped."); break
-                time.sleep(0.015); continue
+                    time.sleep(0.010); continue
+                time.sleep(0.010); continue
             empty_frames = 0
 
             frame = cv2.flip(frame, 1)
-            frame = enhance_frame(frame)
             h, w  = frame.shape[:2]
+
+            # ── Fast Inference Downscaling (640x360) ───────────────────────
+            small_frame = cv2.resize(frame, (640, 360))
+            small_frame = enhance_frame(small_frame)
 
             if canvas is None or canvas.shape[:2] != (h, w):
                 canvas = np.zeros((h, w, 3), dtype=np.uint8)
@@ -497,7 +569,7 @@ def run() -> int:
 
             ts_ms  = max(last_ts_ms + 1, int((now - start_mono) * 1000))
             last_ts_ms = ts_ms
-            rgb    = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            rgb    = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
             mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             result = landmarker.detect_for_video(mp_img, ts_ms)
             hands  = result.hand_landmarks if result.hand_landmarks else []
@@ -639,7 +711,6 @@ def run() -> int:
                                             (0, 200, 255), 3, cv2.LINE_AA)
                                 if pinch_out.anchor_xy:
                                     ax2, ay2 = pinch_out.anchor_xy
-                                    # Scale down anchor screen coordinates to frame resolution if needed
                                     ax_f = int(ax2 * w / screen_w)
                                     ay_f = int(ay2 * h / screen_h)
                                     cv2.drawMarker(frame, (ax_f, ay_f), (0, 255, 180),
@@ -662,12 +733,16 @@ def run() -> int:
 
             logger.mode(mode_text)
 
-            # Update floating widget if preview is hidden
+            # Update floating widget if preview is hidden and widget is active
             if not show_preview:
                 floating_widget.update_text(mode_text, locked=clutch_ctrl.locked)
 
             # ── Canvas overlay & HUD ───────────────────────────────────────
             if show_preview:
+                if not cv_window_created:
+                    cv2.namedWindow(s.window_title, cv2.WINDOW_NORMAL)
+                    cv_window_created = True
+
                 if canvas_mode and canvas is not None:
                     mask = canvas.any(axis=2)
                     frame[mask] = cv2.addWeighted(frame, 0.20, canvas, 0.80, 0)[mask]
@@ -699,9 +774,9 @@ def run() -> int:
                     logger.event(f"Debug {'ON' if debug_mode else 'OFF'}")
 
                 if cv2.getWindowProperty(s.window_title, cv2.WND_PROP_VISIBLE) < 1:
-                    # User closed OpenCV window -> switch to background mode & show floating widget
                     show_preview = False
                     show_preview_var.set(False)
+                    cv_window_created = False
                     floating_widget.show()
 
     except pyautogui.FailSafeException:
@@ -709,6 +784,7 @@ def run() -> int:
     except KeyboardInterrupt:
         print("[INFO] Interrupted.")
     finally:
+        frame_grabber.stop()
         if pinch_ctrl.pinching:
             try: pyautogui.mouseUp()
             except Exception: pass
