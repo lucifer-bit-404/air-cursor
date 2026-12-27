@@ -79,26 +79,19 @@ def enhance_frame(frame: np.ndarray) -> np.ndarray:
 # ─── Cursor velocity tracker ──────────────────────────────────────────────────
 
 class VelocityTracker:
-    """
-    Tracks normalized cursor velocity over a short rolling window.
-    Used by PinchController's velocity gate: if the user is still
-    swiping the cursor across the screen, pinch is deferred until
-    they slow down — preventing accidental click-while-moving.
-    """
     def __init__(self, window: int = 5) -> None:
         self._xs: Deque[Tuple[float, float]] = collections.deque(maxlen=window)
 
     def update(self, nx: float, ny: float, t: float) -> float:
-        """Push new sample; return instantaneous speed (normalized units/sec)."""
         if self._xs:
             px, py = self._xs[-1][0], self._xs[-1][1]
-            pt = self._xs[-1][2] if len(self._xs[0]) > 2 else t  # type: ignore[misc]
-        self._xs.append((nx, ny, t))  # type: ignore[arg-type]
+            pt = self._xs[-1][2] if len(self._xs[0]) > 2 else t
+        self._xs.append((nx, ny, t))
         if len(self._xs) < 2:
             return 0.0
-        (x0, y0, t0), (x1, y1, t1) = self._xs[0], self._xs[-1]  # type: ignore[misc]
+        (x0, y0, t0), (x1, y1, t1) = self._xs[0], self._xs[-1]
         dt = max(t1 - t0, 1e-4)
-        return (abs(x1 - x0) + abs(y1 - y0)) / dt  # Manhattan speed (normalized)
+        return (abs(x1 - x0) + abs(y1 - y0)) / dt
 
     def reset(self) -> None:
         self._xs.clear()
@@ -126,6 +119,7 @@ def open_camera(s: Settings) -> cv2.VideoCapture:
     for backend in (cv2.CAP_DSHOW, cv2.CAP_ANY):
         cap = cv2.VideoCapture(s.camera_index, backend)
         if cap.isOpened():
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
             cap.set(cv2.CAP_PROP_FRAME_WIDTH,  s.frame_width)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, s.frame_height)
             cap.set(cv2.CAP_PROP_FPS, 30)
@@ -151,7 +145,6 @@ def create_landmarker(s: Settings) -> vision.HandLandmarker:
 # ─── Coordinate mapping ───────────────────────────────────────────────────────
 
 def map_to_screen(x: float, y: float, s: Settings) -> Tuple[float, float]:
-    """Landmark [0..1] → compact active-box → [0..1] screen normal."""
     span_x = max(1.0 - 2.0 * s.margin_x,              1e-4)
     span_y = max(1.0 - s.margin_top - s.margin_bottom, 1e-4)
     return (min(max((x - s.margin_x)   / span_x, 0.0), 1.0),
@@ -217,6 +210,8 @@ class FloatingStatusWidget:
     def __init__(self, parent, toggle_callback):
         self.parent = parent
         self.toggle_callback = toggle_callback
+        self.x = 0
+        self.y = 0
 
         self.win = tk.Toplevel(parent)
         self.win.overrideredirect(True)
@@ -316,6 +311,8 @@ def run() -> int:
 
     show_preview = True
     running_loop = True
+    debug_mode = debug_flag
+    canvas_mode = False
 
     def toggle_control_panel():
         if root.winfo_viewable():
@@ -328,14 +325,12 @@ def run() -> int:
     floating_widget = FloatingStatusWidget(root, toggle_control_panel)
 
     if not debug_flag:
-        # Background mode: hide control panel and camera preview, show floating indicator
         root.withdraw()
         show_preview = False
         show_preview_var.set(False)
         floating_widget.show()
         print("[INFO] Air Cursor running in background mode. Double-click the floating indicator to open Control Panel, or run with --debug.")
     else:
-        # Debug mode: show control panel and camera preview
         root.deiconify()
         show_preview = True
         show_preview_var.set(True)
@@ -343,6 +338,20 @@ def run() -> int:
         debug_mode = True
         floating_widget.hide()
         print("[INFO] Air Cursor running in Debug mode with camera preview & Control Panel.")
+
+    def apply_lock_state(state: bool):
+        nonlocal prev_canvas_pt, last_sent_xy
+        clutch_ctrl.locked = state
+        clutch_ctrl.reset_hold()
+        cursor_filter.reset()
+        scroll_ctrl.reset()
+        vel_tracker.reset()
+        prev_canvas_pt = None
+        last_sent_xy = None
+        if pinch_ctrl.reset() == "DROP":
+            pyautogui.mouseUp()
+        two_hand_ctrl.reset()
+        logger.event("LOCKED 🔒" if clutch_ctrl.locked else "UNLOCKED 🔓")
 
     def on_toggle_preview():
         nonlocal show_preview
@@ -362,15 +371,11 @@ def run() -> int:
         nonlocal canvas_mode, prev_canvas_pt
         canvas_mode = canvas_mode_var.get()
         prev_canvas_pt = None
-        if pinch_ctrl_reset_drop(): pyautogui.mouseUp()
+        if pinch_ctrl.reset() == "DROP": pyautogui.mouseUp()
         logger.event(f"Canvas {'ON' if canvas_mode else 'OFF'}")
 
     def on_toggle_lock():
-        nonlocal clutch_ctrl
-        clutch_ctrl.locked = locked_var.get()
-        clutch_ctrl.reset_hold()
-        cursor_filter.reset(); scroll_ctrl.reset(); vel_tracker.reset()
-        logger.event("LOCKED 🔒" if clutch_ctrl.locked else "UNLOCKED 🔓")
+        apply_lock_state(locked_var.get())
 
     def on_toggle_debug():
         nonlocal debug_mode
@@ -395,20 +400,11 @@ def run() -> int:
     def on_quit():
         nonlocal running_loop
         running_loop = False
-        try:
-            root.quit()
-            root.destroy()
-        except Exception:
-            pass
 
     quit_btn = ttk.Button(actions_frame, text="Quit Air Cursor [q]", command=on_quit)
     quit_btn.pack(fill=tk.X, pady=2)
 
     root.protocol("WM_DELETE_WINDOW", on_quit)
-
-    # Helper wrapper for pinch_ctrl reset drop
-    def pinch_ctrl_reset_drop():
-        return pinch_ctrl.reset() == "DROP"
 
     try:
         landmarker = create_landmarker(s)
@@ -432,11 +428,9 @@ def run() -> int:
     vel_tracker   = VelocityTracker(window=5)
 
     canvas: Optional[np.ndarray] = None
-    canvas_mode   = False
     color_idx     = 0
     prev_canvas_pt: Optional[Tuple[int, int]] = None
     last_sent_xy: Optional[Tuple[int, int]] = None
-    debug_mode    = False
 
     start_mono = time.monotonic()
     last_ts_ms = -1
@@ -444,6 +438,12 @@ def run() -> int:
     empty_frames = 0
     cur_vel = 0.0
     mode_text = "IDLE"
+
+    # Caching variables for optimized Tkinter UI updates
+    last_status = ""
+    last_canvas_mode = None
+    last_locked = None
+    last_debug_mode = None
 
     print(
         f"[READY] {screen_w}×{screen_h}  |  "
@@ -455,18 +455,25 @@ def run() -> int:
         while running_loop:
             try:
                 root.update()
-                root.update_idletasks()
             except Exception:
                 break
 
             if not root.winfo_exists():
                 break
 
-            # Sync UI variables
-            status_var.set(mode_text)
-            canvas_mode_var.set(canvas_mode)
-            locked_var.set(clutch_ctrl.locked)
-            debug_mode_var.set(debug_mode)
+            # Optimized UI sync (only update when values change)
+            if mode_text != last_status:
+                status_var.set(mode_text)
+                last_status = mode_text
+            if canvas_mode != last_canvas_mode:
+                canvas_mode_var.set(canvas_mode)
+                last_canvas_mode = canvas_mode
+            if clutch_ctrl.locked != last_locked:
+                locked_var.set(clutch_ctrl.locked)
+                last_locked = clutch_ctrl.locked
+            if debug_mode != last_debug_mode:
+                debug_mode_var.set(debug_mode)
+                last_debug_mode = debug_mode
 
             ok, frame = cap.read()
             if not ok or frame is None or frame.size == 0:
@@ -496,8 +503,9 @@ def run() -> int:
             hands  = result.hand_landmarks if result.hand_landmarks else []
 
             skel_col = (60, 60, 230) if clutch_ctrl.locked else (0, 220, 110)
-            for lm in hands:
-                draw_skeleton(frame, lm, w, h, skel_col)
+            if show_preview:
+                for lm in hands:
+                    draw_skeleton(frame, lm, w, h, skel_col)
 
             mode_text = "LOCKED 🔒" if clutch_ctrl.locked else "IDLE"
             pose_dbg  = ""
@@ -507,11 +515,7 @@ def run() -> int:
                 pose_s = classify_hand_pose(hands[0])
                 if debug_mode: pose_dbg = pose_s
                 if clutch_ctrl.update(pose_s, now):
-                    cursor_filter.reset(); scroll_ctrl.reset()
-                    vel_tracker.reset();   prev_canvas_pt = None; last_sent_xy = None
-                    if pinch_ctrl.reset() == "DROP": pyautogui.mouseUp()
-                    two_hand_ctrl.reset()
-                    logger.event("LOCKED 🔒" if clutch_ctrl.locked else "UNLOCKED 🔓")
+                    apply_lock_state(not clutch_ctrl.locked)
             else:
                 clutch_ctrl.reset_hold()
 
@@ -528,7 +532,7 @@ def run() -> int:
 
                 res2 = two_hand_ctrl.update(hands, w, h, now)
                 mode_text = res2.mode_label
-                if res2.line_pts:
+                if res2.line_pts and show_preview:
                     cv2.line(frame, res2.line_pts[0], res2.line_pts[1], (0, 255, 255), 2, cv2.LINE_AA)
                 exec_two_hand(res2, logger)
 
@@ -556,8 +560,9 @@ def run() -> int:
                     if scroll_out.ticks != 0:
                         _raw_scroll(scroll_out.ticks)
                     mode_text = scroll_out.mode_label
-                    cv2.circle(frame, (ix, iy), 8, (100, 255, 100), -1)
-                    cv2.circle(frame, (int(lm[12].x * w), int(lm[12].y * h)), 8, (100, 255, 100), -1)
+                    if show_preview:
+                        cv2.circle(frame, (ix, iy), 8, (100, 255, 100), -1)
+                        cv2.circle(frame, (int(lm[12].x * w), int(lm[12].y * h)), 8, (100, 255, 100), -1)
 
                 # ── Pinch / Drag / Click ───────────────────────────────────
                 else:
@@ -576,11 +581,13 @@ def run() -> int:
                             if prev_canvas_pt:
                                 cv2.line(canvas, prev_canvas_pt, (ix, iy), draw_bgr, 4, cv2.LINE_AA)
                             prev_canvas_pt = (ix, iy)
-                            cv2.circle(frame, (ix, iy), 7, draw_bgr, -1)
+                            if show_preview:
+                                cv2.circle(frame, (ix, iy), 7, draw_bgr, -1)
                             mode_text = "CANVAS DRAW ✏"
                         else:
                             prev_canvas_pt = None
-                            cv2.circle(frame, (ix, iy), 8, draw_bgr, 2)
+                            if show_preview:
+                                cv2.circle(frame, (ix, iy), 8, draw_bgr, 2)
                             mode_text = "CANVAS HOVER"
                     else:
                         prev_canvas_pt = None
@@ -617,31 +624,35 @@ def run() -> int:
                                 logger.event("🖱 Click")
 
                         # ── Visual feedback ────────────────────────────────
-                        if pinch_out.dragging:
-                            mode_text = "DRAGGING 🖐 (Release to drop)"
-                            cv2.circle(frame, (ix, iy), 10, (0, 80, 255), -1)
-                            cv2.line(frame, (tx, ty), (ix, iy), (0, 100, 255), 2, cv2.LINE_AA)
+                        if show_preview:
+                            if pinch_out.dragging:
+                                mode_text = "DRAGGING 🖐 (Release to drop)"
+                                cv2.circle(frame, (ix, iy), 10, (0, 80, 255), -1)
+                                cv2.line(frame, (tx, ty), (ix, iy), (0, 100, 255), 2, cv2.LINE_AA)
 
-                        elif pinch_out.pinching:
-                            pct = pinch_out.charge_pct
-                            mode_text = f"PINCH HOLD {pct}%  →  Drag"
-                            cv2.circle(frame, (ix, iy), 10, (0, 200, 255), 2)
-                            angle = int(360 * pct / 100)
-                            cv2.ellipse(frame, (ix, iy), (22, 22), -90, 0, angle,
-                                        (0, 200, 255), 3, cv2.LINE_AA)
-                            if pinch_out.anchor_xy:
-                                ax2, ay2 = pinch_out.anchor_xy
-                                cv2.drawMarker(frame, (ax2, ay2), (0, 255, 180),
-                                               cv2.MARKER_CROSS, 20, 2, cv2.LINE_AA)
+                            elif pinch_out.pinching:
+                                pct = pinch_out.charge_pct
+                                mode_text = f"PINCH HOLD {pct}%  →  Drag"
+                                cv2.circle(frame, (ix, iy), 10, (0, 200, 255), 2)
+                                angle = int(360 * pct / 100)
+                                cv2.ellipse(frame, (ix, iy), (22, 22), -90, 0, angle,
+                                            (0, 200, 255), 3, cv2.LINE_AA)
+                                if pinch_out.anchor_xy:
+                                    ax2, ay2 = pinch_out.anchor_xy
+                                    # Scale down anchor screen coordinates to frame resolution if needed
+                                    ax_f = int(ax2 * w / screen_w)
+                                    ay_f = int(ay2 * h / screen_h)
+                                    cv2.drawMarker(frame, (ax_f, ay_f), (0, 255, 180),
+                                                   cv2.MARKER_CROSS, 20, 2, cv2.LINE_AA)
 
-                        elif cur_vel > s.pinch_velocity_gate:
-                            mode_text = "MOVING (slow down to click)"
-                            cv2.circle(frame, (ix, iy), 8, (60, 180, 255), 2)
-                        else:
-                            mode_text = "MOVE 👆  (ready to click)"
-                            cv2.circle(frame, (ix, iy), 8, (0, 255, 230), -1)
+                            elif cur_vel > s.pinch_velocity_gate:
+                                mode_text = "MOVING (slow down to click)"
+                                cv2.circle(frame, (ix, iy), 8, (60, 180, 255), 2)
+                            else:
+                                mode_text = "MOVE 👆  (ready to click)"
+                                cv2.circle(frame, (ix, iy), 8, (0, 255, 230), -1)
 
-                        cv2.circle(frame, (tx, ty), 6, (255, 140, 0), -1)
+                            cv2.circle(frame, (tx, ty), 6, (255, 140, 0), -1)
 
             else:
                 two_hand_ctrl.reset(); scroll_ctrl.reset()
@@ -655,45 +666,43 @@ def run() -> int:
             if not show_preview:
                 floating_widget.update_text(mode_text, locked=clutch_ctrl.locked)
 
-            # ── Canvas overlay ─────────────────────────────────────────────
-            if canvas_mode and canvas is not None:
-                mask = canvas.any(axis=2)
-                frame[mask] = cv2.addWeighted(frame, 0.20, canvas, 0.80, 0)[mask]
-
-            draw_hud(frame, s, mode_text, clutch_ctrl.locked, canvas_mode,
-                     CANVAS_COLORS[color_idx][0], fps,
-                     cur_vel if debug_mode else 0.0,
-                     pose_dbg if debug_mode else "")
-
+            # ── Canvas overlay & HUD ───────────────────────────────────────
             if show_preview:
-                cv2.imshow(s.window_title, frame)
-                if cv2.getWindowProperty(s.window_title, cv2.WND_PROP_VISIBLE) < 1:
-                    break
+                if canvas_mode and canvas is not None:
+                    mask = canvas.any(axis=2)
+                    frame[mask] = cv2.addWeighted(frame, 0.20, canvas, 0.80, 0)[mask]
 
-            # ── Keyboard shortcuts ─────────────────────────────────────────
-            key = cv2.waitKey(1) & 0xFF
-            if key in (ord("q"), 27):
-                break
-            elif key == ord("c"):
-                canvas_mode = not canvas_mode;  prev_canvas_pt = None
-                if pinch_ctrl.reset() == "DROP": pyautogui.mouseUp()
-                logger.event(f"Canvas {'ON' if canvas_mode else 'OFF'}")
-            elif key == ord("x"):
-                canvas = np.zeros((h, w, 3), dtype=np.uint8);  prev_canvas_pt = None
-                logger.event("Canvas cleared")
-            elif key == ord("k"):
-                color_idx = (color_idx + 1) % len(CANVAS_COLORS)
-                logger.event(f"Canvas color → {CANVAS_COLORS[color_idx][0]}")
-            elif key == ord("l"):
-                clutch_ctrl.locked = not clutch_ctrl.locked;  clutch_ctrl.reset_hold()
-                cursor_filter.reset();  scroll_ctrl.reset();  vel_tracker.reset()
-                prev_canvas_pt = None;  last_sent_xy = None
-                if pinch_ctrl.reset() == "DROP": pyautogui.mouseUp()
-                two_hand_ctrl.reset()
-                logger.event("LOCKED 🔒" if clutch_ctrl.locked else "UNLOCKED 🔓")
-            elif key == ord("d"):
-                debug_mode = not debug_mode
-                logger.event(f"Debug {'ON' if debug_mode else 'OFF'}")
+                draw_hud(frame, s, mode_text, clutch_ctrl.locked, canvas_mode,
+                         CANVAS_COLORS[color_idx][0], fps,
+                         cur_vel if debug_mode else 0.0,
+                         pose_dbg if debug_mode else "")
+                cv2.imshow(s.window_title, frame)
+
+                # ── Keyboard shortcuts ─────────────────────────────────────
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), 27):
+                    break
+                elif key == ord("c"):
+                    canvas_mode = not canvas_mode;  prev_canvas_pt = None
+                    if pinch_ctrl.reset() == "DROP": pyautogui.mouseUp()
+                    logger.event(f"Canvas {'ON' if canvas_mode else 'OFF'}")
+                elif key == ord("x"):
+                    canvas = np.zeros((h, w, 3), dtype=np.uint8);  prev_canvas_pt = None
+                    logger.event("Canvas cleared")
+                elif key == ord("k"):
+                    color_idx = (color_idx + 1) % len(CANVAS_COLORS)
+                    logger.event(f"Canvas color → {CANVAS_COLORS[color_idx][0]}")
+                elif key == ord("l"):
+                    apply_lock_state(not clutch_ctrl.locked)
+                elif key == ord("d"):
+                    debug_mode = not debug_mode
+                    logger.event(f"Debug {'ON' if debug_mode else 'OFF'}")
+
+                if cv2.getWindowProperty(s.window_title, cv2.WND_PROP_VISIBLE) < 1:
+                    # User closed OpenCV window -> switch to background mode & show floating widget
+                    show_preview = False
+                    show_preview_var.set(False)
+                    floating_widget.show()
 
     except pyautogui.FailSafeException:
         print("[INFO] FailSafe triggered. Exiting.")
