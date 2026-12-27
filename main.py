@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import time
 import collections
+import argparse
 from typing import Deque, Optional, Tuple
 
 _APP_DIR = str(Path(__file__).resolve().parent)
@@ -212,7 +213,10 @@ def exec_two_hand(res, logger: StatusLogger) -> None:
 # ─── Floating Status Widget ───────────────────────────────────────────────────
 
 class FloatingStatusWidget:
-    def __init__(self, parent):
+    def __init__(self, parent, toggle_callback):
+        self.parent = parent
+        self.toggle_callback = toggle_callback
+
         self.win = tk.Toplevel(parent)
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
@@ -220,13 +224,16 @@ class FloatingStatusWidget:
         self.win.configure(bg="#1e1e1e")
         self.win.geometry("240x55+50+50")
 
-        self.label = tk.Label(self.win, text="Air Cursor: IDLE", fg="#00ffcc", bg="#1e1e1e", font=("Segoe UI", 10, "bold"), justify=tk.CENTER)
-        self.label.pack(expand=True, fill=tk.BOTH, padx=8, pady=8)
+        self.label = tk.Label(self.win, text="Air Cursor: IDLE\n(Double-click to open Panel)", fg="#00ffcc", bg="#1e1e1e", font=("Segoe UI", 9, "bold"), justify=tk.CENTER)
+        self.label.pack(expand=True, fill=tk.BOTH, padx=6, pady=6)
 
         self.label.bind("<Button-1>", self.start_move)
         self.label.bind("<B1-Motion>", self.do_move)
+        self.label.bind("<Double-Button-1>", lambda e: self.toggle_callback())
+
         self.win.bind("<Button-1>", self.start_move)
         self.win.bind("<B1-Motion>", self.do_move)
+        self.win.bind("<Double-Button-1>", lambda e: self.toggle_callback())
         self.win.withdraw()
 
     def start_move(self, event):
@@ -241,7 +248,7 @@ class FloatingStatusWidget:
         self.win.geometry(f"+{x}+{y}")
 
     def update_text(self, text, locked=False):
-        self.label.config(text=text, fg="#ff5555" if locked else "#00ffcc")
+        self.label.config(text=f"{text}\n(Double-click to open Panel)", fg="#ff5555" if locked else "#00ffcc")
 
     def show(self):
         try:
@@ -268,6 +275,12 @@ def run() -> int:
     s = Settings()
     logger   = StatusLogger()
     screen_w, screen_h = pyautogui.size()
+
+    # ── Command-line arguments ────────────────────────────────────────────────
+    parser = argparse.ArgumentParser(description="Air Cursor AI Gesture Control")
+    parser.add_argument("--debug", action="store_true", help="Show OpenCV camera preview and Tkinter control panel")
+    args, unknown = parser.parse_known_args()
+    debug_flag = args.debug
 
     # ── Initialize Tkinter Control Panel ─────────────────────────────────────
     root = tk.Tk()
@@ -303,7 +316,32 @@ def run() -> int:
     show_preview = True
     running_loop = True
 
-    floating_widget = FloatingStatusWidget(root)
+    def toggle_control_panel():
+        if root.winfo_viewable():
+            root.withdraw()
+            logger.event("Control Panel hidden by user")
+        else:
+            root.deiconify()
+            logger.event("Control Panel shown by user")
+
+    floating_widget = FloatingStatusWidget(root, toggle_control_panel)
+
+    if not debug_flag:
+        # Background mode: hide control panel and camera preview, show floating indicator
+        root.withdraw()
+        show_preview = False
+        show_preview_var.set(False)
+        floating_widget.show()
+        print("[INFO] Air Cursor running in background mode. Double-click the floating indicator to open Control Panel, or run with --debug.")
+    else:
+        # Debug mode: show control panel and camera preview
+        root.deiconify()
+        show_preview = True
+        show_preview_var.set(True)
+        debug_mode_var.set(True)
+        debug_mode = True
+        floating_widget.hide()
+        print("[INFO] Air Cursor running in Debug mode with camera preview & Control Panel.")
 
     def on_toggle_preview():
         nonlocal show_preview
