@@ -122,6 +122,7 @@ class FrameGrabber:
         self.cap = cap
         self.frame: Optional[np.ndarray] = None
         self.ok = False
+        self.frame_id = 0
         self.running = True
         self.lock = threading.Lock()
         self.thread = threading.Thread(target=self._update, daemon=True)
@@ -134,17 +135,22 @@ class FrameGrabber:
                 with self.lock:
                     self.frame = frame
                     self.ok = ok
+                    self.frame_id += 1
             else:
                 time.sleep(0.005)
 
-    def read(self) -> Tuple[bool, Optional[np.ndarray]]:
+    def read(self) -> Tuple[bool, Optional[np.ndarray], int]:
         with self.lock:
             if self.frame is not None:
-                return self.ok, self.frame.copy()
-            return False, None
+                return self.ok, self.frame.copy(), self.frame_id
+            return False, None, 0
 
     def stop(self) -> None:
         self.running = False
+        try:
+            self.thread.join(timeout=1.0)
+        except Exception:
+            pass
 
 
 # ─── Camera / Landmarker setup ────────────────────────────────────────────────
@@ -320,8 +326,8 @@ def run() -> int:
     # ── Initialize Tkinter Control Panel ─────────────────────────────────────
     root = tk.Tk()
     root.title("Air Cursor - Control Panel")
-    root.geometry("340x440")
-    root.minsize(300, 320)
+    root.geometry("360x440")
+    root.minsize(320, 420)
     root.attributes("-topmost", True)
 
     show_preview_var = tk.BooleanVar(value=True)
@@ -352,6 +358,7 @@ def run() -> int:
     running_loop = True
     debug_mode = debug_flag
     canvas_mode = False
+    cv_window_created = False
 
     def toggle_control_panel():
         if root.winfo_viewable():
@@ -395,13 +402,14 @@ def run() -> int:
         logger.event("LOCKED 🔒" if clutch_ctrl.locked else "UNLOCKED 🔓")
 
     def on_toggle_preview():
-        nonlocal show_preview
+        nonlocal show_preview, cv_window_created
         show_preview = show_preview_var.get()
         if not show_preview:
             try:
                 cv2.destroyWindow(s.window_title)
             except Exception:
                 pass
+            cv_window_created = False
             floating_widget.show()
             logger.event("Camera Preview HIDDEN (Floating Indicator active)")
         else:
@@ -445,9 +453,9 @@ def run() -> int:
     panel_size_btn_frame = ttk.Frame(size_frame)
     panel_size_btn_frame.pack(fill=tk.X, pady=2)
     ttk.Label(panel_size_btn_frame, text="Panel Size:").pack(side=tk.LEFT, padx=4)
-    ttk.Button(panel_size_btn_frame, text="Small", width=6, command=lambda: resize_panel(300, 360)).pack(side=tk.LEFT, padx=2)
-    ttk.Button(panel_size_btn_frame, text="Med", width=6, command=lambda: resize_panel(360, 440)).pack(side=tk.LEFT, padx=2)
-    ttk.Button(panel_size_btn_frame, text="Large", width=6, command=lambda: resize_panel(420, 500)).pack(side=tk.LEFT, padx=2)
+    ttk.Button(panel_size_btn_frame, text="Small", width=6, command=lambda: resize_panel(340, 420)).pack(side=tk.LEFT, padx=2)
+    ttk.Button(panel_size_btn_frame, text="Med", width=6, command=lambda: resize_panel(380, 480)).pack(side=tk.LEFT, padx=2)
+    ttk.Button(panel_size_btn_frame, text="Large", width=6, command=lambda: resize_panel(440, 540)).pack(side=tk.LEFT, padx=2)
 
     def resize_opencv(w: int, h: int):
         if show_preview:
@@ -517,7 +525,7 @@ def run() -> int:
     last_locked = None
     last_debug_mode = None
 
-    cv_window_created = False
+    last_processed_frame_id = -1
 
     print(
         f"[READY] {screen_w}×{screen_h}  |  "
@@ -549,12 +557,20 @@ def run() -> int:
                 debug_mode_var.set(debug_mode)
                 last_debug_mode = debug_mode
 
-            ok, frame = frame_grabber.read()
+            ok, frame, frame_id = frame_grabber.read()
             if not ok or frame is None or frame.size == 0:
                 empty_frames += 1
                 if empty_frames >= s.max_empty_frames:
-                    time.sleep(0.010); continue
-                time.sleep(0.010); continue
+                    print("[ERROR] Webcam disconnected or stopped responding.")
+                    break
+                time.sleep(0.010)
+                continue
+
+            # Skip duplicate processing if no new frame was captured by the thread
+            if frame_id == last_processed_frame_id:
+                time.sleep(0.003)
+                continue
+            last_processed_frame_id = frame_id
             empty_frames = 0
 
             frame = cv2.flip(frame, 1)
