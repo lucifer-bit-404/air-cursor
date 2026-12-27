@@ -11,6 +11,8 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 import ctypes
+import tkinter as tk
+from tkinter import ttk
 import cv2
 import mediapipe as mp
 from mediapipe.tasks import python as mp_python
@@ -207,6 +209,59 @@ def exec_two_hand(res, logger: StatusLogger) -> None:
         pyautogui.press("volumedown");  logger.event("Vol Down 🔉")
 
 
+# ─── Floating Status Widget ───────────────────────────────────────────────────
+
+class FloatingStatusWidget:
+    def __init__(self, parent):
+        self.win = tk.Toplevel(parent)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.attributes("-alpha", 0.85)
+        self.win.configure(bg="#1e1e1e")
+        self.win.geometry("240x55+50+50")
+
+        self.label = tk.Label(self.win, text="Air Cursor: IDLE", fg="#00ffcc", bg="#1e1e1e", font=("Segoe UI", 10, "bold"), justify=tk.CENTER)
+        self.label.pack(expand=True, fill=tk.BOTH, padx=8, pady=8)
+
+        self.label.bind("<Button-1>", self.start_move)
+        self.label.bind("<B1-Motion>", self.do_move)
+        self.win.bind("<Button-1>", self.start_move)
+        self.win.bind("<B1-Motion>", self.do_move)
+        self.win.withdraw()
+
+    def start_move(self, event):
+        self.x = event.x
+        self.y = event.y
+
+    def do_move(self, event):
+        deltax = event.x - self.x
+        deltay = event.y - self.y
+        x = self.win.winfo_x() + deltax
+        y = self.win.winfo_y() + deltay
+        self.win.geometry(f"+{x}+{y}")
+
+    def update_text(self, text, locked=False):
+        self.label.config(text=text, fg="#ff5555" if locked else "#00ffcc")
+
+    def show(self):
+        try:
+            self.win.deiconify()
+        except Exception:
+            pass
+
+    def hide(self):
+        try:
+            self.win.withdraw()
+        except Exception:
+            pass
+
+    def destroy(self):
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+
 # ─── Main loop ────────────────────────────────────────────────────────────────
 
 def run() -> int:
@@ -214,15 +269,121 @@ def run() -> int:
     logger   = StatusLogger()
     screen_w, screen_h = pyautogui.size()
 
+    # ── Initialize Tkinter Control Panel ─────────────────────────────────────
+    root = tk.Tk()
+    root.title("Air Cursor - Control Panel")
+    root.geometry("320x340")
+    root.minsize(300, 320)
+    root.attributes("-topmost", True)
+
+    show_preview_var = tk.BooleanVar(value=True)
+    canvas_mode_var  = tk.BooleanVar(value=False)
+    locked_var       = tk.BooleanVar(value=False)
+    debug_mode_var   = tk.BooleanVar(value=False)
+    status_var       = tk.StringVar(value="IDLE")
+
+    style = ttk.Style()
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+
+    header_frame = ttk.Frame(root, padding=10)
+    header_frame.pack(fill=tk.X)
+    ttk.Label(header_frame, text="🖐️ Air Cursor Control Panel", font=("Segoe UI", 11, "bold")).pack(side=tk.LEFT)
+
+    status_frame = ttk.LabelFrame(root, text="Current Status", padding=10)
+    status_frame.pack(fill=tk.X, padx=10, pady=5)
+    status_lbl = ttk.Label(status_frame, textvariable=status_var, font=("Segoe UI", 10, "bold"), foreground="#007acc")
+    status_lbl.pack(anchor=tk.W)
+
+    controls_frame = ttk.LabelFrame(root, text="Display & Feature Controls", padding=10)
+    controls_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+
+    show_preview = True
+    running_loop = True
+
+    floating_widget = FloatingStatusWidget(root)
+
+    def on_toggle_preview():
+        nonlocal show_preview
+        show_preview = show_preview_var.get()
+        if not show_preview:
+            try:
+                cv2.destroyWindow(s.window_title)
+            except Exception:
+                pass
+            floating_widget.show()
+            logger.event("Camera Preview HIDDEN (Floating Indicator active)")
+        else:
+            floating_widget.hide()
+            logger.event("Camera Preview SHOWN")
+
+    def on_toggle_canvas():
+        nonlocal canvas_mode, prev_canvas_pt
+        canvas_mode = canvas_mode_var.get()
+        prev_canvas_pt = None
+        if pinch_ctrl_reset_drop(): pyautogui.mouseUp()
+        logger.event(f"Canvas {'ON' if canvas_mode else 'OFF'}")
+
+    def on_toggle_lock():
+        nonlocal clutch_ctrl
+        clutch_ctrl.locked = locked_var.get()
+        clutch_ctrl.reset_hold()
+        cursor_filter.reset(); scroll_ctrl.reset(); vel_tracker.reset()
+        logger.event("LOCKED 🔒" if clutch_ctrl.locked else "UNLOCKED 🔓")
+
+    def on_toggle_debug():
+        nonlocal debug_mode
+        debug_mode = debug_mode_var.get()
+        logger.event(f"Debug {'ON' if debug_mode else 'OFF'}")
+
+    preview_chk = ttk.Checkbutton(controls_frame, text="Show Camera Preview Window", variable=show_preview_var, command=on_toggle_preview)
+    preview_chk.pack(anchor=tk.W, pady=4)
+
+    canvas_chk = ttk.Checkbutton(controls_frame, text="Air Canvas Mode [c]", variable=canvas_mode_var, command=on_toggle_canvas)
+    canvas_chk.pack(anchor=tk.W, pady=4)
+
+    lock_chk = ttk.Checkbutton(controls_frame, text="Lock Cursor (Fist) [l]", variable=locked_var, command=on_toggle_lock)
+    lock_chk.pack(anchor=tk.W, pady=4)
+
+    debug_chk = ttk.Checkbutton(controls_frame, text="Debug Overlay [d]", variable=debug_mode_var, command=on_toggle_debug)
+    debug_chk.pack(anchor=tk.W, pady=4)
+
+    actions_frame = ttk.Frame(root, padding=10)
+    actions_frame.pack(fill=tk.X, padx=5)
+
+    def on_quit():
+        nonlocal running_loop
+        running_loop = False
+        try:
+            root.quit()
+            root.destroy()
+        except Exception:
+            pass
+
+    quit_btn = ttk.Button(actions_frame, text="Quit Air Cursor [q]", command=on_quit)
+    quit_btn.pack(fill=tk.X, pady=2)
+
+    root.protocol("WM_DELETE_WINDOW", on_quit)
+
+    # Helper wrapper for pinch_ctrl reset drop
+    def pinch_ctrl_reset_drop():
+        return pinch_ctrl.reset() == "DROP"
+
     try:
         landmarker = create_landmarker(s)
     except Exception as exc:
-        print(f"[ERROR] HandLandmarker load failed: {exc}"); return 1
+        print(f"[ERROR] HandLandmarker load failed: {exc}")
+        root.destroy()
+        return 1
 
     cap = open_camera(s)
     if not cap.isOpened():
         print("[ERROR] Cannot open webcam. Check camera privacy permissions.")
-        landmarker.close(); return 1
+        landmarker.close()
+        root.destroy()
+        return 1
 
     cursor_filter = OneEuroFilter2D(s.filter_min_cutoff, s.filter_beta, s.filter_d_cutoff)
     pinch_ctrl    = PinchController(s)
@@ -242,7 +403,8 @@ def run() -> int:
     last_ts_ms = -1
     fps = 0.0;  prev_fps_t = start_mono
     empty_frames = 0
-    cur_vel = 0.0        # normalized cursor speed, updated each frame
+    cur_vel = 0.0
+    mode_text = "IDLE"
 
     print(
         f"[READY] {screen_w}×{screen_h}  |  "
@@ -251,7 +413,22 @@ def run() -> int:
     )
 
     try:
-        while True:
+        while running_loop:
+            try:
+                root.update()
+                root.update_idletasks()
+            except Exception:
+                break
+
+            if not root.winfo_exists():
+                break
+
+            # Sync UI variables
+            status_var.set(mode_text)
+            canvas_mode_var.set(canvas_mode)
+            locked_var.set(clutch_ctrl.locked)
+            debug_mode_var.set(debug_mode)
+
             ok, frame = cap.read()
             if not ok or frame is None or frame.size == 0:
                 empty_frames += 1
@@ -370,7 +547,6 @@ def run() -> int:
                         prev_canvas_pt = None
 
                         # ── Move cursor ────────────────────────────────────
-                        # During pre-drag pinch: actively hold cursor at anchor
                         if pinch_out.freeze_cursor and pinch_out.anchor_xy:
                             move_xy = pinch_out.anchor_xy
                         else:
@@ -393,9 +569,6 @@ def run() -> int:
                             logger.event("🖱 Drop")
 
                         elif pinch_out.event == "CLICK":
-                            # ★ KEY FIX: pass explicit coordinates so the click
-                            # always lands exactly at the frozen anchor position,
-                            # regardless of any residual cursor drift.
                             if pinch_out.click_xy:
                                 cx, cy = pinch_out.click_xy
                                 pyautogui.click(cx, cy)
@@ -414,11 +587,9 @@ def run() -> int:
                             pct = pinch_out.charge_pct
                             mode_text = f"PINCH HOLD {pct}%  →  Drag"
                             cv2.circle(frame, (ix, iy), 10, (0, 200, 255), 2)
-                            # Charge-up arc shows drag countdown
                             angle = int(360 * pct / 100)
                             cv2.ellipse(frame, (ix, iy), (22, 22), -90, 0, angle,
                                         (0, 200, 255), 3, cv2.LINE_AA)
-                            # Show frozen anchor crosshair
                             if pinch_out.anchor_xy:
                                 ax2, ay2 = pinch_out.anchor_xy
                                 cv2.drawMarker(frame, (ax2, ay2), (0, 255, 180),
@@ -434,13 +605,16 @@ def run() -> int:
                         cv2.circle(frame, (tx, ty), 6, (255, 140, 0), -1)
 
             else:
-                # ── No hands ──────────────────────────────────────────────
                 two_hand_ctrl.reset(); scroll_ctrl.reset()
                 vel_tracker.reset();   prev_canvas_pt = None; last_sent_xy = None
                 if pinch_ctrl.reset() == "DROP": pyautogui.mouseUp()
                 mode_text = "NO HAND DETECTED"
 
             logger.mode(mode_text)
+
+            # Update floating widget if preview is hidden
+            if not show_preview:
+                floating_widget.update_text(mode_text, locked=clutch_ctrl.locked)
 
             # ── Canvas overlay ─────────────────────────────────────────────
             if canvas_mode and canvas is not None:
@@ -451,7 +625,11 @@ def run() -> int:
                      CANVAS_COLORS[color_idx][0], fps,
                      cur_vel if debug_mode else 0.0,
                      pose_dbg if debug_mode else "")
-            cv2.imshow(s.window_title, frame)
+
+            if show_preview:
+                cv2.imshow(s.window_title, frame)
+                if cv2.getWindowProperty(s.window_title, cv2.WND_PROP_VISIBLE) < 1:
+                    break
 
             # ── Keyboard shortcuts ─────────────────────────────────────────
             key = cv2.waitKey(1) & 0xFF
@@ -478,9 +656,6 @@ def run() -> int:
                 debug_mode = not debug_mode
                 logger.event(f"Debug {'ON' if debug_mode else 'OFF'}")
 
-            if cv2.getWindowProperty(s.window_title, cv2.WND_PROP_VISIBLE) < 1:
-                break
-
     except pyautogui.FailSafeException:
         print("[INFO] FailSafe triggered. Exiting.")
     except KeyboardInterrupt:
@@ -490,7 +665,12 @@ def run() -> int:
             try: pyautogui.mouseUp()
             except Exception: pass
         landmarker.close();  cap.release();  cv2.destroyAllWindows()
-        print("[EXIT] Cleaned up: webcam, landmarker, mouse state.")
+        try:
+            floating_widget.destroy()
+            root.destroy()
+        except Exception:
+            pass
+        print("[EXIT] Cleaned up: webcam, landmarker, mouse state, UI.")
 
     return 0
 
