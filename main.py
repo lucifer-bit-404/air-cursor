@@ -128,6 +128,7 @@ def open_camera(s: Settings) -> cv2.VideoCapture:
         if cap.isOpened():
             cap.set(cv2.CAP_PROP_FRAME_WIDTH,  s.frame_width)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, s.frame_height)
+            cap.set(cv2.CAP_PROP_FPS, 30)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             return cap
         cap.release()
